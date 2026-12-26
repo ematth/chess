@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from concurrent.futures import ProcessPoolExecutor
+import hashlib
 import json
 import math
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Mapping
 
 import chess
 import chess.engine
@@ -14,6 +15,7 @@ import chess.pgn
 import numpy as np
 import torch
 from torch.utils.data import Dataset
+from tqdm.auto import tqdm
 
 from chess_jepa.encoding import (
     encode_board,
@@ -237,10 +239,13 @@ class TransitionDataset(Dataset):
             "in_check": torch.tensor(a["in_check"][idx], dtype=torch.float32),
         }
 
-    def save_npz(self, path: str | Path) -> Path:
+    def save_npz(self, path: str | Path, compressed: bool = True) -> Path:
         out = Path(path)
         out.parent.mkdir(parents=True, exist_ok=True)
-        np.savez_compressed(out, **self.arrays)
+        if compressed:
+            np.savez_compressed(out, **self.arrays)
+        else:
+            np.savez(out, **self.arrays)
         return out
 
     @classmethod
@@ -248,6 +253,13 @@ class TransitionDataset(Dataset):
         with np.load(path) as data:
             arrays = {k: data[k] for k in cls.ARRAY_KEYS}
         return cls(arrays)
+
+    @classmethod
+    def concat(cls, datasets: Iterable["TransitionDataset"]) -> "TransitionDataset":
+        ds_list = list(datasets)
+        if not ds_list:
+            raise ValueError("Cannot concatenate an empty sequence of TransitionDatasets.")
+        return cls({k: np.concatenate([d.arrays[k] for d in ds_list], axis=0) for k in cls.ARRAY_KEYS})
 
     def subset(self, indices: np.ndarray) -> "TransitionDataset":
         return TransitionDataset({k: v[indices] for k, v in self.arrays.items()})
@@ -262,6 +274,93 @@ class TransitionDataset(Dataset):
         val_idx = perm[:n_val]
         train_idx = perm[n_val:]
         return self.subset(train_idx), self.subset(val_idx)
+
+
+class FastBatchLoader:
+    """Vectorized batch iterator backed by compact contiguous CPU tensors (10-50x faster than per-item DataLoader)."""
+
+    _LONG_KEYS = (
+        "s_squares",
+        "s_ep",
+        "next_squares",
+        "next_ep",
+        "move_from",
+        "move_to",
+        "move_promo",
+        "policy_idx",
+        "turn",
+    )
+    _FLOAT_KEYS = (
+        "s_global",
+        "next_global",
+        "wdl_target",
+        "material",
+        "in_check",
+    )
+
+    def __init__(
+        self,
+        dataset: TransitionDataset,
+        batch_size: int,
+        shuffle: bool = False,
+        drop_last: bool = False,
+        seed: int = 42,
+        device: torch.device | None = None,
+        pin_memory: bool = False,
+    ) -> None:
+        self.dataset = dataset
+        self.batch_size = int(batch_size)
+        self.shuffle = shuffle
+        self.drop_last = drop_last
+        self.seed = int(seed)
+        self.device = device
+        self.use_pin = bool(pin_memory and device is not None and device.type == "cuda")
+        self._epoch = 0
+        self._n = len(dataset)
+
+        # Keep compact storage dtypes in RAM (uint8 / int16 / float32 -> ~209 bytes/sample)
+        self._tensors: dict[str, torch.Tensor] = {}
+        for k in TransitionDataset.ARRAY_KEYS:
+            arr = np.ascontiguousarray(dataset.arrays[k])
+            self._tensors[k] = torch.from_numpy(arr)
+
+    def set_epoch(self, epoch: int) -> None:
+        self._epoch = int(epoch)
+
+    def __len__(self) -> int:
+        if self.drop_last:
+            return self._n // self.batch_size
+        return (self._n + self.batch_size - 1) // self.batch_size
+
+    def __iter__(self):
+        if self.shuffle:
+            gen = torch.Generator()
+            gen.manual_seed(self.seed + self._epoch * 100_003)
+            order = torch.randperm(self._n, generator=gen)
+        else:
+            order = None
+
+        limit = (self._n // self.batch_size) * self.batch_size if self.drop_last else self._n
+        for start in range(0, limit, self.batch_size):
+            end = min(start + self.batch_size, self._n)
+            idx = order[start:end] if order is not None else slice(start, end)
+            batch: dict[str, torch.Tensor] = {}
+            for k in self._LONG_KEYS:
+                t = self._tensors[k][idx]
+                if self.use_pin:
+                    t = t.pin_memory()
+                if self.device is not None:
+                    t = t.to(self.device, non_blocking=self.use_pin)
+                batch[k] = t.to(dtype=torch.long)
+            for k in self._FLOAT_KEYS:
+                t = self._tensors[k][idx]
+                if self.use_pin:
+                    t = t.pin_memory()
+                if self.device is not None:
+                    t = t.to(self.device, non_blocking=self.use_pin)
+                batch[k] = t.to(dtype=torch.float32)
+            yield batch
+        self._epoch += 1
 
 
 def _pack_records(records: list[dict]) -> TransitionDataset:
@@ -581,3 +680,232 @@ def generate_stockfish_dataset(
     if max_positions is not None and len(all_records) > max_positions:
         all_records = all_records[:max_positions]
     return _pack_records(all_records)
+
+
+def _lichess_eval_to_cp_white(
+    cp: float | int | None,
+    mate: int | None,
+    cp_clip: float = 2000.0,
+) -> float | None:
+    """Convert Lichess eval (cp or mate, White perspective) into a clipped float centipawn score."""
+    if cp is not None:
+        val = float(cp)
+        if not math.isfinite(val):
+            return None
+        return max(-cp_clip, min(cp_clip, val))
+    if mate is not None:
+        m = int(mate)
+        if m == 0:
+            return None
+        return cp_clip if m > 0 else -cp_clip
+    return None
+
+
+def _parse_lichess_eval_chunk(args: tuple[list[tuple[str, str, float]], float]) -> dict[str, np.ndarray] | None:
+    """Worker function: parse raw (fen, first_move_uci, cp_white) tuples into packed compact NumPy arrays."""
+    raw_items, cp_scale = args
+    records: list[dict] = []
+    for fen, mv_uci, cp_white in raw_items:
+        try:
+            board = chess.Board(fen)
+            if board.is_game_over():
+                continue
+            move = chess.Move.from_uci(mv_uci)
+            if move not in board.legal_moves:
+                continue
+        except ValueError:
+            continue
+
+        wdl = wdl_from_cp(cp_white, scale=cp_scale)
+        before = board.copy(stack=False)
+        board.push(move)
+        after = board.copy(stack=False)
+        records.append(_make_transition_record(before, move, after, wdl))
+
+    if not records:
+        return None
+    return _pack_records(records).arrays
+
+
+def verify_dataset_perspective(dataset: TransitionDataset, min_samples_per_side: int = 100) -> dict[str, float]:
+    """Verify White-perspective WDL alignment separately for White-to-move and Black-to-move positions."""
+    turn = dataset.arrays["turn"]
+    mat = dataset.arrays["material"].astype(np.float64)
+    wdl = dataset.arrays["wdl_target"].astype(np.float64)
+    score_w = wdl[:, 2] - wdl[:, 0]
+
+    def _safe_corr(x: np.ndarray, y: np.ndarray) -> float:
+        if len(x) < 2 or float(np.std(x)) < 1e-8 or float(np.std(y)) < 1e-8:
+            return float("nan")
+        return float(np.corrcoef(x, y)[0, 1])
+
+    w_mask = turn == 1
+    b_mask = turn == 0
+    corr_w = _safe_corr(score_w[w_mask], mat[w_mask])
+    corr_b = _safe_corr(score_w[b_mask], mat[b_mask])
+
+    if (
+        int(w_mask.sum()) >= min_samples_per_side
+        and int(b_mask.sum()) >= min_samples_per_side
+        and math.isfinite(corr_w)
+        and math.isfinite(corr_b)
+        and corr_w > 0.15
+        and corr_b < 0.0
+    ):
+        raise ValueError(
+            f"Perspective sanity check failed: White-to-move material/eval corr={corr_w:+.3f}, "
+            f"but Black-to-move corr={corr_b:+.3f} (expected both positive in White's perspective)."
+        )
+
+    return {
+        "n_total": int(len(dataset)),
+        "white_turn_frac": float(w_mask.mean()),
+        "corr_eval_material_white_turn": corr_w,
+        "corr_eval_material_black_turn": corr_b,
+        "mean_abs_material": float(np.abs(mat).mean()),
+    }
+
+
+def build_dataset_from_lichess_eval_rows(
+    rows: Iterable[Mapping],
+    max_positions: int,
+    min_depth: int = 12,
+    cp_scale: float = 200.0,
+    cp_clip: float = 2000.0,
+    deduplicate_fen: bool = True,
+    workers: int = 4,
+    chunk_size: int = 16_384,
+    show_progress: bool = True,
+    verify_perspective: bool = True,
+) -> TransitionDataset:
+    """Convert an iterable of Lichess evaluation dicts ({fen, line, cp, mate, depth}) into a TransitionDataset."""
+    if max_positions <= 0:
+        raise ValueError(f"max_positions must be > 0, got {max_positions}")
+
+    seen_hashes: set[bytes] = set()
+    packed_chunks: list[TransitionDataset] = []
+    collected = 0
+    raw_batch: list[tuple[str, str, float]] = []
+
+    pbar = tqdm(total=max_positions, desc="Building Lichess eval dataset", disable=not show_progress)
+
+    def _flush_batch(items: list[tuple[str, str, float]], executor: ProcessPoolExecutor | None) -> None:
+        nonlocal collected
+        if not items:
+            return
+        if executor is None or len(items) < 2048:
+            arrs = _parse_lichess_eval_chunk((items, cp_scale))
+            results = [arrs] if arrs is not None else []
+        else:
+            sub_size = max(512, math.ceil(len(items) / workers))
+            sub_tasks = [(items[i : i + sub_size], cp_scale) for i in range(0, len(items), sub_size)]
+            results = [r for r in executor.map(_parse_lichess_eval_chunk, sub_tasks) if r is not None]
+
+        for arrs in results:
+            ds_chunk = TransitionDataset(arrs)
+            rem = max_positions - collected
+            if rem <= 0:
+                break
+            if len(ds_chunk) > rem:
+                ds_chunk = ds_chunk.subset(np.arange(rem))
+            packed_chunks.append(ds_chunk)
+            collected += len(ds_chunk)
+            pbar.update(len(ds_chunk))
+
+    effective_workers = max(1, int(workers))
+    executor = ProcessPoolExecutor(max_workers=effective_workers) if effective_workers > 1 else None
+    try:
+        for row in rows:
+            if collected >= max_positions:
+                break
+            depth = row.get("depth")
+            if depth is not None and int(depth) < min_depth:
+                continue
+
+            line = row.get("line") or row.get("pv")
+            if not line or not isinstance(line, str):
+                continue
+            first_mv = line.split(" ", 1)[0].strip()
+            if len(first_mv) < 4:
+                continue
+
+            fen = row.get("fen")
+            if not fen or not isinstance(fen, str):
+                continue
+
+            cp_white = _lichess_eval_to_cp_white(row.get("cp"), row.get("mate"), cp_clip=cp_clip)
+            if cp_white is None:
+                continue
+
+            if deduplicate_fen:
+                # 4-field board position key (piece placement, turn, castling, en passant)
+                pos_key = " ".join(fen.split()[:4]).encode("ascii", errors="ignore")
+                digest = hashlib.blake2b(pos_key, digest_size=8).digest()
+                if digest in seen_hashes:
+                    continue
+                seen_hashes.add(digest)
+
+            raw_batch.append((fen, first_mv, cp_white))
+            if len(raw_batch) >= chunk_size:
+                _flush_batch(raw_batch, executor)
+                raw_batch = []
+
+        if raw_batch and collected < max_positions:
+            _flush_batch(raw_batch, executor)
+    finally:
+        pbar.close()
+        if executor is not None:
+            executor.shutdown(wait=True)
+
+    if not packed_chunks:
+        raise ValueError("No valid chess transitions were parsed from Lichess evaluation rows.")
+
+    dataset = TransitionDataset.concat(packed_chunks)
+    if verify_perspective:
+        stats = verify_dataset_perspective(dataset)
+        if show_progress:
+            print(
+                f"[Lichess Dataset] n={stats['n_total']:,} white_turn={stats['white_turn_frac']:.3f} "
+                f"corr(eval,mat) W={stats['corr_eval_material_white_turn']:+.3f} "
+                f"B={stats['corr_eval_material_black_turn']:+.3f}"
+            )
+    return dataset
+
+
+def build_dataset_from_hf_lichess(
+    max_positions: int = 1_000_000,
+    dataset_name: str = "Lichess/chess-position-evaluations",
+    split: str = "train",
+    min_depth: int = 12,
+    cp_scale: float = 200.0,
+    cp_clip: float = 2000.0,
+    shuffle_buffer: int = 50_000,
+    deduplicate_fen: bool = True,
+    workers: int = 4,
+    seed: int = 42,
+    show_progress: bool = True,
+) -> TransitionDataset:
+    """Stream Stockfish-evaluated positions directly from HuggingFace Lichess/chess-position-evaluations."""
+    try:
+        from datasets import load_dataset
+    except ImportError as exc:
+        raise ImportError(
+            "HuggingFace `datasets` is required for --hf-lichess. "
+            "Install it with: pip install -e '.[colab]' (or `pip install datasets pyarrow`)."
+        ) from exc
+
+    stream = load_dataset(dataset_name, split=split, streaming=True)
+    if shuffle_buffer > 0:
+        stream = stream.shuffle(seed=seed, buffer_size=shuffle_buffer)
+
+    return build_dataset_from_lichess_eval_rows(
+        stream,
+        max_positions=max_positions,
+        min_depth=min_depth,
+        cp_scale=cp_scale,
+        cp_clip=cp_clip,
+        deduplicate_fen=deduplicate_fen,
+        workers=workers,
+        show_progress=show_progress,
+        verify_perspective=True,
+    )

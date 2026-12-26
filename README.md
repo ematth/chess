@@ -58,3 +58,30 @@ uv run chess-jepa match --ckpt runs/dual_player/best_player.pt --opponent heuris
 uv run chess-jepa play --ckpt runs/dual_player/best_player.pt --sims 64
 uv run chess-jepa uci --ckpt runs/dual_player/best_player.pt --sims 64
 ```
+
+## Google Colab Pro GPU Scaling Pipeline
+
+To scale from small models/datasets (`micro`, 10k positions) up to large models/datasets (`medium`/`large`/`xlarge`, 1M+ Stockfish-evaluated positions) and extrapolate power laws to 100M–1B parameter engines:
+
+1. **Model Presets (`config.py`)**: `micro` (d=64, L=2), `tiny` (d=128, L=4), `small` (d=192, L=6), `medium` (d=256, L=8), `large` (d=384, L=12), and `xlarge` (d=512, L=16).
+2. **GPU Acceleration & Crash Resilience**: Automatic CUDA `bf16`/`fp16` AMP + TF32, vectorized contiguous batch loading (`FastBatchLoader`), gradient accumulation tuned to GPU VRAM (L4 24GB / A100 40–80GB / T4 16GB), and epoch-level resumable checkpoints (`latest.pt`, `latest_player.pt`, `summary.json`) saved directly to Google Drive.
+3. **HuggingFace Lichess Evaluations Loader**: Stream millions of deduplicated depth-14+ Stockfish evaluations directly from `Lichess/chess-position-evaluations` with built-in White/Black perspective verification.
+
+### Run on Colab Pro
+
+1. Push this repo to GitHub.
+2. Open [`notebooks/colab_scaling_pipeline.ipynb`](notebooks/colab_scaling_pipeline.ipynb) in Google Colab (`Runtime -> Change runtime type -> A100 or L4 GPU`).
+3. Set `GITHUB_REPO_URL` in Cell 1 and run top-to-bottom (`run_profile="pilot"` for a ~30 min check, then `"full"` for the 1M-position / `large`-model sweep).
+
+### CLI Equivalents
+
+```bash
+# Stream 1M Stockfish depth-14+ evaluations from HuggingFace Lichess dataset
+uv run chess-jepa generate-data --hf-lichess --max-positions 1000000 --min-depth 14 --workers 8 --output data/lichess_1m.npz
+
+# Run a resumable parameter + data scaling sweep (Dual JEPA vs Supervised Scratch)
+uv run chess-jepa scale-sweep --data data/lichess_1m.npz --presets micro tiny small medium large --data-sizes 50000 200000 1000000 --save-dir runs/scaling
+
+# Refit scaling laws & regenerate power-law extrapolation plots
+uv run chess-jepa scale-analyze --save-dir runs/scaling
+```

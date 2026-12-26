@@ -24,6 +24,7 @@ def vicreg_regularization(
     eps: float = 1e-4,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """VICReg variance + covariance anti-collapse regularization on [N, D] representations."""
+    z = z.float()
     n, d = z.shape
     if n < 2:
         zero = z.new_tensor(0.0)
@@ -49,6 +50,7 @@ def sigreg_regularization(
     t_max: float = 3.0,
 ) -> torch.Tensor:
     """LeJEPA SIGReg: sliced Epps-Pulley test pushing latent distribution toward N(0, I)."""
+    z = z.float()
     n, d = z.shape
     if n < 2:
         return z.new_tensor(0.0)
@@ -136,8 +138,8 @@ def _latent_mse(
     target: EncoderOutput,
     token_weight: float,
 ) -> torch.Tensor:
-    cls_loss = F.mse_loss(pred.cls, target.cls)
-    sq_loss = F.mse_loss(pred.squares, target.squares)
+    cls_loss = F.mse_loss(pred.cls.float(), target.cls.float())
+    sq_loss = F.mse_loss(pred.squares.float(), target.squares.float())
     return cls_loss + token_weight * sq_loss
 
 
@@ -225,12 +227,12 @@ def compute_jepa_pretrain_loss(
         pred_next = model.predict(z, side="white", move_from=m_from, move_to=m_to, move_promo=m_promo)
         loss_dyn = _latent_mse(pred_next, z_next_tgt, cfg.token_loss_weight)
 
-        loss_mask = s_gf.new_tensor(0.0)
+        loss_mask = s_gf.new_tensor(0.0, dtype=torch.float32)
         if cfg.loss_mask_weight > 0.0:
             masked_sq, mask = _apply_random_square_mask(s_sq, cfg.mask_ratio)
             z_masked = model.encode(masked_sq, s_gf, s_ep, side="white")
             pred_masked = model.predict(z_masked, side="white")
-            loss_mask = F.mse_loss(pred_masked.squares[mask], z.squares.detach()[mask])
+            loss_mask = F.mse_loss(pred_masked.squares[mask].float(), z.squares.detach()[mask].float())
 
         reg = compute_anti_collapse_loss(z, cfg)
         total = (
@@ -312,12 +314,12 @@ def compute_jepa_pretrain_loss(
             z_wm = model.encode(masked_sq[w_mask], s_gf[w_mask], s_ep[w_mask], side="white")
             p_wm = model.predict(z_wm, side="white")
             m_w = sq_mask[w_mask]
-            mask_terms.append(F.mse_loss(p_wm.squares[m_w], z_b.squares.detach()[w_mask][m_w]))
+            mask_terms.append(F.mse_loss(p_wm.squares[m_w].float(), z_b.squares.detach()[w_mask][m_w].float()))
         if b_mask.any():
             z_bm = model.encode(masked_sq[b_mask], s_gf[b_mask], s_ep[b_mask], side="black")
             p_bm = model.predict(z_bm, side="black")
             m_b = sq_mask[b_mask]
-            mask_terms.append(F.mse_loss(p_bm.squares[m_b], z_w.squares.detach()[b_mask][m_b]))
+            mask_terms.append(F.mse_loss(p_bm.squares[m_b].float(), z_w.squares.detach()[b_mask][m_b].float()))
 
     loss_mask = sum(mask_terms) / float(len(mask_terms)) if mask_terms else s_gf.new_tensor(0.0)
 

@@ -153,6 +153,7 @@ def benchmark_vs_stockfish(
     engine: ChessJEPAEngine,
     stockfish_path: str = "stockfish",
     skill_level: int = 0,
+    uci_elo: int | None = None,
     movetime: float = 0.05,
     sf_nodes: int | None = None,
     num_games: int = 10,
@@ -161,7 +162,13 @@ def benchmark_vs_stockfish(
 ) -> dict:
     sf = chess.engine.SimpleEngine.popen_uci(stockfish_path)
     try:
-        sf.configure({"Skill Level": skill_level, "Threads": 1})
+        opts: dict = {"Threads": 1}
+        if uci_elo is not None:
+            opts["UCI_LimitStrength"] = True
+            opts["UCI_Elo"] = int(uci_elo)
+        else:
+            opts["Skill Level"] = int(skill_level)
+        sf.configure(opts)
         limit = (
             chess.engine.Limit(nodes=sf_nodes)
             if sf_nodes is not None

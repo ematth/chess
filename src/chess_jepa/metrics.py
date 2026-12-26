@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
+from typing import Iterable
 
 import torch
 import torch.nn.functional as F
-from torch.utils.data import DataLoader
 
 from chess_jepa.encoding import flip_encoded_torch, flip_move_factored_torch
 from chess_jepa.models import ChessJEPABase
@@ -64,9 +65,10 @@ def mean_cosine_similarity(x: torch.Tensor, y: torch.Tensor) -> float:
 @torch.no_grad()
 def evaluate_convergence_and_health(
     model: ChessJEPABase,
-    loader: DataLoader,
+    loader: Iterable[dict[str, torch.Tensor]],
     device: torch.device,
     max_samples: int = 2048,
+    amp_dtype: torch.dtype | None = None,
 ) -> dict[str, float]:
     """Compute convergence (CKA, cosine sim, L2 gap) and health (effective rank, std) on val data."""
     was_training = model.training
@@ -79,26 +81,33 @@ def evaluate_convergence_and_health(
     dyn_cos_sum = 0.0
     n_seen = 0
 
+    ctx = (
+        torch.amp.autocast(device_type=device.type, dtype=amp_dtype)
+        if amp_dtype is not None
+        else contextlib.nullcontext()
+    )
+
     for batch in loader:
-        s_sq = batch["s_squares"].to(device)
-        s_gf = batch["s_global"].to(device)
-        s_ep = batch["s_ep"].to(device)
-        n_sq = batch["next_squares"].to(device)
-        n_gf = batch["next_global"].to(device)
-        n_ep = batch["next_ep"].to(device)
-        m_from = batch["move_from"].to(device)
-        m_to = batch["move_to"].to(device)
-        m_promo = batch["move_promo"].to(device)
-        turn = batch["turn"].to(device)
+        s_sq = batch["s_squares"].to(device, non_blocking=True)
+        s_gf = batch["s_global"].to(device, non_blocking=True)
+        s_ep = batch["s_ep"].to(device, non_blocking=True)
+        n_sq = batch["next_squares"].to(device, non_blocking=True)
+        n_gf = batch["next_global"].to(device, non_blocking=True)
+        n_ep = batch["next_ep"].to(device, non_blocking=True)
+        m_from = batch["move_from"].to(device, non_blocking=True)
+        m_to = batch["move_to"].to(device, non_blocking=True)
+        m_promo = batch["move_promo"].to(device, non_blocking=True)
+        turn = batch["turn"].to(device, non_blocking=True)
 
         bsz = s_sq.shape[0]
-        z_w = model.encode(s_sq, s_gf, s_ep, side="white")
-        z_b = model.encode(s_sq, s_gf, s_ep, side="black")
+        with ctx:
+            z_w = model.encode(s_sq, s_gf, s_ep, side="white")
+            z_b = model.encode(s_sq, s_gf, s_ep, side="black")
 
-        cls_w_list.append(z_w.cls.cpu())
-        cls_b_list.append(z_b.cls.cpu())
+        cls_w_list.append(z_w.cls.float().cpu())
+        cls_b_list.append(z_b.cls.float().cpu())
 
-        sq_cos = F.cosine_similarity(z_w.squares, z_b.squares, dim=-1).mean().item()
+        sq_cos = F.cosine_similarity(z_w.squares.float(), z_b.squares.float(), dim=-1).mean().item()
         sq_cos_sum += sq_cos * bsz
 
         # Transition prediction accuracy (cross-side for dual/adapter, canonical/self for single)
@@ -117,11 +126,12 @@ def evaluate_convergence_and_health(
                 m_f_d[b_mask], m_t_d[b_mask], m_p_d[b_mask] = flip_move_factored_torch(
                     m_f_d[b_mask], m_t_d[b_mask], m_p_d[b_mask]
                 )
-            z_src = model.encode(s_sq_d, s_gf_d, s_ep_d, side="white")
-            tgt = model.encode(n_sq_d, n_gf_d, n_ep_d, side="white")
-            pred = model.predict(z_src, side="white", move_from=m_f_d, move_to=m_t_d, move_promo=m_p_d)
-            dyn_mse_sum += float(F.mse_loss(pred.cls, tgt.cls).item()) * bsz
-            dyn_cos_sum += float(F.cosine_similarity(pred.cls, tgt.cls, dim=-1).mean().item()) * bsz
+            with ctx:
+                z_src = model.encode(s_sq_d, s_gf_d, s_ep_d, side="white")
+                tgt = model.encode(n_sq_d, n_gf_d, n_ep_d, side="white")
+                pred = model.predict(z_src, side="white", move_from=m_f_d, move_to=m_t_d, move_promo=m_p_d)
+            dyn_mse_sum += float(F.mse_loss(pred.cls.float(), tgt.cls.float()).item()) * bsz
+            dyn_cos_sum += float(F.cosine_similarity(pred.cls.float(), tgt.cls.float(), dim=-1).mean().item()) * bsz
         else:
             w_mask = turn == 1
             b_mask = ~w_mask
@@ -129,28 +139,30 @@ def evaluate_convergence_and_health(
             batch_dyn_cos = 0.0
             parts = 0
             if w_mask.any():
-                tgt = model.encode(n_sq[w_mask], n_gf[w_mask], n_ep[w_mask], side="black")
-                pred = model.predict(
-                    z_w.index(w_mask),
-                    side="white",
-                    move_from=m_from[w_mask],
-                    move_to=m_to[w_mask],
-                    move_promo=m_promo[w_mask],
-                )
-                batch_dyn_mse += float(F.mse_loss(pred.cls, tgt.cls).item())
-                batch_dyn_cos += float(F.cosine_similarity(pred.cls, tgt.cls, dim=-1).mean().item())
+                with ctx:
+                    tgt = model.encode(n_sq[w_mask], n_gf[w_mask], n_ep[w_mask], side="black")
+                    pred = model.predict(
+                        z_w.index(w_mask),
+                        side="white",
+                        move_from=m_from[w_mask],
+                        move_to=m_to[w_mask],
+                        move_promo=m_promo[w_mask],
+                    )
+                batch_dyn_mse += float(F.mse_loss(pred.cls.float(), tgt.cls.float()).item())
+                batch_dyn_cos += float(F.cosine_similarity(pred.cls.float(), tgt.cls.float(), dim=-1).mean().item())
                 parts += 1
             if b_mask.any():
-                tgt = model.encode(n_sq[b_mask], n_gf[b_mask], n_ep[b_mask], side="white")
-                pred = model.predict(
-                    z_b.index(b_mask),
-                    side="black",
-                    move_from=m_from[b_mask],
-                    move_to=m_to[b_mask],
-                    move_promo=m_promo[b_mask],
-                )
-                batch_dyn_mse += float(F.mse_loss(pred.cls, tgt.cls).item())
-                batch_dyn_cos += float(F.cosine_similarity(pred.cls, tgt.cls, dim=-1).mean().item())
+                with ctx:
+                    tgt = model.encode(n_sq[b_mask], n_gf[b_mask], n_ep[b_mask], side="white")
+                    pred = model.predict(
+                        z_b.index(b_mask),
+                        side="black",
+                        move_from=m_from[b_mask],
+                        move_to=m_to[b_mask],
+                        move_promo=m_promo[b_mask],
+                    )
+                batch_dyn_mse += float(F.mse_loss(pred.cls.float(), tgt.cls.float()).item())
+                batch_dyn_cos += float(F.cosine_similarity(pred.cls.float(), tgt.cls.float(), dim=-1).mean().item())
                 parts += 1
 
             if parts > 0:

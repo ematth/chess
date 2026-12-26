@@ -5,11 +5,10 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.data import DataLoader
 
-from chess_jepa.data import TransitionDataset
+from chess_jepa.data import FastBatchLoader, TransitionDataset
 from chess_jepa.models import ChessJEPABase
-from chess_jepa.train_jepa import resolve_device
+from chess_jepa.train_jepa import make_autocast_context, resolve_amp_dtype, resolve_device
 
 
 @torch.no_grad()
@@ -21,7 +20,9 @@ def _extract_features(
     max_samples: int = 4096,
 ) -> dict[str, torch.Tensor]:
     model.eval()
-    loader = DataLoader(dataset, batch_size=batch_size, shuffle=False)
+    loader = FastBatchLoader(dataset, batch_size=batch_size, shuffle=False, device=device)
+    amp_dtype = resolve_amp_dtype("auto", device)
+    ctx = make_autocast_context(device, amp_dtype)
 
     cls_w, cls_b = [], []
     sq_w, sq_b = [], []
@@ -29,24 +30,25 @@ def _extract_features(
     n_seen = 0
 
     for batch in loader:
-        s_sq = batch["s_squares"].to(device)
-        s_gf = batch["s_global"].to(device)
-        s_ep = batch["s_ep"].to(device)
+        s_sq = batch["s_squares"]
+        s_gf = batch["s_global"]
+        s_ep = batch["s_ep"]
 
-        zw = model.encode(s_sq, s_gf, s_ep, side="white")
-        zb = model.encode(s_sq, s_gf, s_ep, side="black")
+        with ctx:
+            zw = model.encode(s_sq, s_gf, s_ep, side="white")
+            zb = model.encode(s_sq, s_gf, s_ep, side="black")
 
-        cls_w.append(zw.cls.cpu())
-        cls_b.append(zb.cls.cpu())
-        sq_w.append(zw.squares.cpu())
-        sq_b.append(zb.squares.cpu())
+        cls_w.append(zw.cls.float().cpu())
+        cls_b.append(zb.cls.float().cpu())
+        sq_w.append(zw.squares.float().cpu())
+        sq_b.append(zb.squares.float().cpu())
 
-        squares_lbl.append(batch["s_squares"])
-        material.append(batch["material"])
-        in_check.append(batch["in_check"])
-        wdl.append(batch["wdl_target"])
+        squares_lbl.append(s_sq.cpu())
+        material.append(batch["material"].cpu())
+        in_check.append(batch["in_check"].cpu())
+        wdl.append(batch["wdl_target"].cpu())
 
-        n_seen += s_sq.shape[0]
+        n_seen += int(s_sq.shape[0])
         if n_seen >= max_samples:
             break
 
