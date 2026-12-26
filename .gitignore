@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+runs/
+checkpoints/
+data/
+*.pt
+*.pth
+*.pgn
+*.pgn.zst
+.DS_Store
